@@ -18,7 +18,12 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -51,6 +56,7 @@ limitations under the License.
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
@@ -812,6 +818,176 @@ TEST_F(CudnnBackendTest, IsSupportedForFusionWithMultipleConcatsIsFalse) {
                        &target_config);
   EXPECT_FALSE(backend.IsSupported(
       *hlo_module->entry_computation()->root_instruction()));
+}
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, std::optional<std::string> value)
+      : name_(name) {
+    if (const char* existing = std::getenv(name_); existing != nullptr) {
+      original_value_ = existing;
+    }
+    if (value.has_value()) {
+      tsl::setenv(name_, value->c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv(name_);
+    }
+  }
+
+  ~ScopedEnvVar() {
+    if (original_value_.has_value()) {
+      tsl::setenv(name_, original_value_->c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv(name_);
+    }
+  }
+
+ private:
+  const char* name_;
+  std::optional<std::string> original_value_;
+};
+
+TEST(CudnnWorkspaceLimitTest, ParsesEnvVar) {
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", std::nullopt);
+    EXPECT_THAT(se::gpu::GetCudnnWorkspaceLimitBytes(),
+                IsOkAndHolds(std::nullopt));
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "-1");
+    EXPECT_THAT(se::gpu::GetCudnnWorkspaceLimitBytes(),
+                IsOkAndHolds(std::nullopt));
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "0");
+    EXPECT_THAT(se::gpu::GetCudnnWorkspaceLimitBytes(),
+                IsOkAndHolds(std::optional<int64_t>(0)));
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "1024");
+    EXPECT_THAT(se::gpu::GetCudnnWorkspaceLimitBytes(),
+                IsOkAndHolds(std::optional<int64_t>(int64_t{1024} << 20)));
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "9000000000000000");
+    EXPECT_THAT(
+        se::gpu::GetCudnnWorkspaceLimitBytes(),
+        IsOkAndHolds(std::optional<int64_t>(std::numeric_limits<int64_t>::max())));
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "4gb");
+    EXPECT_THAT(se::gpu::GetCudnnWorkspaceLimitBytes(),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(CudnnWorkspaceLimitTest,
+     FallbackEscalatesWhenPrimaryPlansExceedWorkspaceLimit) {
+  bool called_fallback = false;
+  CudnnBackendConfig fallback_algo;
+  fallback_algo.set_algo_id(7);
+  fallback_algo.mutable_workspace_size()->set_value(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<CudnnBackendConfig> configs,
+      GetConvolutionAlgorithmsWithFallback(
+          [&](bool use_fallback)
+              -> absl::StatusOr<std::vector<CudnnBackendConfig>> {
+            if (!use_fallback) {
+              return absl::ResourceExhaustedError("primary plans too large");
+            }
+            called_fallback = true;
+            return std::vector<CudnnBackendConfig>{fallback_algo};
+          }));
+  EXPECT_TRUE(called_fallback);
+  ASSERT_THAT(configs, SizeIs(1));
+  EXPECT_EQ(configs[0].algo_id(), 7);
+}
+
+TEST(CudnnWorkspaceLimitTest,
+     ReturnsResourceExhaustedWhenPrimaryAndFallbackExceedWorkspaceLimit) {
+  absl::StatusOr<std::vector<CudnnBackendConfig>> configs =
+      GetConvolutionAlgorithmsWithFallback(
+          [](bool use_fallback)
+              -> absl::StatusOr<std::vector<CudnnBackendConfig>> {
+            if (!use_fallback) {
+              return absl::ResourceExhaustedError("primary requires 100 GiB");
+            }
+            return absl::ResourceExhaustedError("fallback requires 150 GiB");
+          });
+  EXPECT_THAT(configs, StatusIs(absl::StatusCode::kResourceExhausted,
+                                HasSubstr("primary requires 100 GiB")));
+  EXPECT_THAT(configs, StatusIs(absl::StatusCode::kResourceExhausted,
+                                HasSubstr("fallback requires 150 GiB")));
+}
+
+TEST(CudnnWorkspaceLimitTest,
+     ReturnsPrimaryResourceExhaustedWhenFallbackIsEmpty) {
+  absl::StatusOr<std::vector<CudnnBackendConfig>> configs =
+      GetConvolutionAlgorithmsWithFallback(
+          [](bool use_fallback)
+              -> absl::StatusOr<std::vector<CudnnBackendConfig>> {
+            if (!use_fallback) {
+              return absl::ResourceExhaustedError("primary requires 100 GiB");
+            }
+            return std::vector<CudnnBackendConfig>{};
+          });
+  EXPECT_THAT(configs, StatusIs(absl::StatusCode::kResourceExhausted,
+                                HasSubstr("primary requires 100 GiB")));
+}
+
+TEST(CudnnWorkspaceLimitTest, PropagatesNonExhaustedPrimaryErrorWithoutFallback) {
+  bool called_fallback = false;
+  absl::StatusOr<std::vector<CudnnBackendConfig>> configs =
+      GetConvolutionAlgorithmsWithFallback(
+          [&](bool use_fallback)
+              -> absl::StatusOr<std::vector<CudnnBackendConfig>> {
+            if (!use_fallback) {
+              return absl::InvalidArgumentError("bad env var");
+            }
+            called_fallback = true;
+            return std::vector<CudnnBackendConfig>{};
+          });
+  EXPECT_FALSE(called_fallback);
+  EXPECT_THAT(configs, StatusIs(absl::StatusCode::kInvalidArgument,
+                                HasSubstr("bad env var")));
+}
+
+TEST_F(CudnnBackendTest, GetSupportedConfigsRespectsWorkspaceLimitEnvVar) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kCudnnCustomCallHlo));
+  const HloInstruction* conv =
+      hlo_module->entry_computation()->root_instruction()->operand(0);
+
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "0");
+    absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
+        backend_->GetSupportedConfigs(*conv);
+    if (configs.ok()) {
+      ASSERT_THAT(*configs, Not(IsEmpty()));
+      for (const std::unique_ptr<BackendConfig>& config : *configs) {
+        EXPECT_EQ(config->algorithm().workspace_size().value(), 0);
+      }
+    } else {
+      EXPECT_THAT(configs, StatusIs(absl::StatusCode::kResourceExhausted,
+                                    HasSubstr("TF_CUDNN_WORKSPACE_LIMIT_IN_MB=0")));
+    }
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "1024");
+    ASSERT_OK_AND_ASSIGN(std::vector<std::unique_ptr<BackendConfig>> configs,
+                         backend_->GetSupportedConfigs(*conv));
+    ASSERT_THAT(configs, Not(IsEmpty()));
+    for (const std::unique_ptr<BackendConfig>& config : configs) {
+      EXPECT_LE(config->algorithm().workspace_size().value(),
+                int64_t{1024} << 20);
+    }
+  }
+  {
+    ScopedEnvVar env("TF_CUDNN_WORKSPACE_LIMIT_IN_MB", "not_a_number");
+    EXPECT_THAT(backend_->GetSupportedConfigs(*conv),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 }  // namespace gpu

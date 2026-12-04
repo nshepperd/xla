@@ -38,7 +38,7 @@ using absl_testing::StatusIs;
 
 ConfigRunner::ConfigProfile CreateProfile(
     CodegenBackend* backend, absl::string_view config_name,
-    absl::Duration duration, int scratch_bytes = 0,
+    absl::Duration duration, int64_t scratch_bytes = 0,
     std::optional<ConfigRunner::Failure> failure = std::nullopt) {
   return ConfigRunner::ConfigProfile{
       /*config=*/{backend, GetTestConfig(config_name)},
@@ -269,6 +269,22 @@ TEST(ConfigSelectorTest, OptimizesScratchBytesWithinPreferredBackend) {
                      /*excluded_backends=*/{}, autotuner::Backend::TRITON));
   EXPECT_THAT(*best.config.backend_config, ConfigMatcher("triton_opt_scratch"));
   EXPECT_EQ(best.scratch_bytes, 100);
+}
+
+TEST(ConfigSelectorTest, Preserves64BitScratchBytesAbove2GiB) {
+  MockCodegenBackend backend;
+  constexpr int64_t kLargeScratchBytes = int64_t{70} << 30;  // 70 GiB
+  constexpr int64_t kSmallScratchBytes = int64_t{134} << 20;  // 134 MiB
+  std::vector<ConfigRunner::ConfigProfile> profiles;
+  profiles.push_back(CreateProfile(&backend, "large_scratch",
+                                   absl::Microseconds(10), kLargeScratchBytes));
+  profiles.push_back(CreateProfile(&backend, "small_scratch",
+                                   absl::Microseconds(11), kSmallScratchBytes));
+
+  ASSERT_OK_AND_ASSIGN(
+      auto best, PickBestConfig(profiles, /*scratch_bytes_window_size_us=*/2));
+  EXPECT_THAT(*best.config.backend_config, ConfigMatcher("small_scratch"));
+  EXPECT_EQ(best.scratch_bytes, kSmallScratchBytes);
 }
 
 }  // namespace

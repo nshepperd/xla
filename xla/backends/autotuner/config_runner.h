@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_AUTOTUNER_CONFIG_RUNNER_H_
 #define XLA_BACKENDS_AUTOTUNER_CONFIG_RUNNER_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,7 +80,7 @@ class ConfigRunner {
     Config config;
     std::optional<Failure> failure;
     absl::Duration duration = absl::ZeroDuration();
-    int scratch_bytes = 0;
+    int64_t scratch_bytes = 0;
     int cluster_index = -1;
     std::string diff_report_with_first_cluster = "";
 

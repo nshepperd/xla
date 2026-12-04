@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_AUTOTUNER_PROFILER_H_
 #define XLA_BACKENDS_AUTOTUNER_PROFILER_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -52,7 +53,7 @@ struct ProfileResult {
   // The output buffer of the executable.
   std::optional<ScopedShapedBuffer> output_buffer = std::nullopt;
   // The scratch bytes used by the executable, if any.
-  int scratch_bytes = 0;
+  int64_t scratch_bytes = 0;
 };
 
 struct InputBuffers {

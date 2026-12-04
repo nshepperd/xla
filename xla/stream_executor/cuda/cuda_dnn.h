@@ -54,6 +54,12 @@ using BatchDescriptorSlice = absl::Span<const dnn::BatchDescriptor>;
 template <typename T>
 using DeviceAddressSlice = absl::Span<const DeviceAddress<T>* const>;
 
+// Parses the TF_CUDNN_WORKSPACE_LIMIT_IN_MB environment variable and returns
+// the configured cuDNN workspace limit in bytes. Returns std::nullopt when
+// unset or negative (unlimited). Returns InvalidArgumentError when the
+// environment variable is set to a non-integer value.
+absl::StatusOr<std::optional<int64_t>> GetCudnnWorkspaceLimitBytes();
+
 class CudnnGraph : public dnn::DnnGraph {
  public:
   explicit CudnnGraph(cudnn_frontend::graph::Graph&& graph)

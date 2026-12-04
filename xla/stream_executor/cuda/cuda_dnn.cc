@@ -1306,6 +1306,21 @@ class CudnnRnnParamsDescriptor {
 
 }  // namespace
 
+absl::StatusOr<std::optional<int64_t>> GetCudnnWorkspaceLimitBytes() {
+  constexpr absl::string_view kEnvVar = "TF_CUDNN_WORKSPACE_LIMIT_IN_MB";
+  int64_t limit_mb = -1;
+  ABSL_RETURN_IF_ERROR(
+      tsl::ReadInt64FromEnvVar(kEnvVar, /*default_val=*/-1, &limit_mb));
+  if (limit_mb < 0) {
+    return std::nullopt;
+  }
+  constexpr int64_t kBytesPerMiB = int64_t{1} << 20;
+  if (limit_mb > std::numeric_limits<int64_t>::max() / kBytesPerMiB) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  return limit_mb * kBytesPerMiB;
+}
+
 class CudnnRnnDescriptor : public dnn::RnnDescriptor {
   CudnnRnnDescriptor(const CudnnHandle& cudnn, gpu::RnnDescriptor rnn_desc,
                      PersistentRnnPlan rnn_plan, int num_layers,
@@ -5460,6 +5475,10 @@ absl::Status CreateOpRunners(
   auto maybe_json_handle_static = CudnnExecutionPlanEngineFilterStatic();
   auto maybe_json_handle_runtime = CudnnExecutionPlanEngineFilterRuntime();
 
+  ABSL_ASSIGN_OR_RETURN(std::optional<int64_t> workspace_limit_bytes,
+                        GetCudnnWorkspaceLimitBytes());
+  std::optional<size_t> min_rejected_workspace_bytes;
+
   out_runners->clear();
   absl::flat_hash_set<dnn::AlgorithmDesc> algorithm_deduplication;
   for (int i = 0; i < filtered_configs.size(); i++) {
@@ -5504,6 +5523,21 @@ absl::Status CreateOpRunners(
               << runner_or.status();
       continue;
     }
+    if (workspace_limit_bytes.has_value()) {
+      const size_t workspace_size = runner_or->GetWorkspaceSize();
+      if (workspace_size > static_cast<size_t>(*workspace_limit_bytes)) {
+        VLOG(2) << "Skipping cuDNN execution plan requiring " << workspace_size
+                << " bytes of workspace, which exceeds "
+                   "TF_CUDNN_WORKSPACE_LIMIT_IN_MB="
+                << (*workspace_limit_bytes >> 20) << " ("
+                << *workspace_limit_bytes << " bytes).";
+        min_rejected_workspace_bytes =
+            min_rejected_workspace_bytes.has_value()
+                ? std::min(*min_rejected_workspace_bytes, workspace_size)
+                : workspace_size;
+        continue;
+      }
+    }
     // We currently collect a list of algorithms using heuristics_mode_a and
     // heuristics_mode_b, so we can potentially have duplicates. But we should
     // not actually autotune the same algorithm twice!
@@ -5519,6 +5553,14 @@ absl::Status CreateOpRunners(
     if (engine_options.require_determinism) {
       break;
     }
+  }
+
+  if (out_runners->empty() && min_rejected_workspace_bytes.has_value()) {
+    return absl::ResourceExhaustedError(absl::StrFormat(
+        "All cuDNN execution plans exceed TF_CUDNN_WORKSPACE_LIMIT_IN_MB=%d "
+        "(%d bytes); smallest available plan requires %u bytes.",
+        *workspace_limit_bytes >> 20, *workspace_limit_bytes,
+        *min_rejected_workspace_bytes));
   }
 
   VLOG(4) << "\nReturned execution plans size: " << out_runners->size();
@@ -7126,10 +7168,11 @@ absl::Status CudnnGraph::Build(dnn::DnnSupport* dnn_support,
           std::make_unique<stream_executor::gpu::ScopedDeactivateContext>();
     }
     if (plan_id.has_value()) {
-      RETURN_CUDNN_FRONTEND_STATUS(
+      RETURN_IF_CUDNN_FRONTEND_ERROR(
           graph_.build_plan_at_index(cudnn.handle(), *plan_id));
+    } else {
+      RETURN_IF_CUDNN_FRONTEND_ERROR(graph_.build_plans(cudnn.handle()));
     }
-    RETURN_CUDNN_FRONTEND_STATUS(graph_.build_plans(cudnn.handle()));
   } else {
     // no need to set_device_properties, it is done in Prepare()
     // See the comment in Prepare()'s deviceless branch for why this is
@@ -7140,10 +7183,25 @@ absl::Status CudnnGraph::Build(dnn::DnnSupport* dnn_support,
           std::make_unique<stream_executor::gpu::ScopedDeactivateContext>();
     }
     if (plan_id.has_value()) {
-      RETURN_CUDNN_FRONTEND_STATUS(graph_.build_plan_at_index(*plan_id));
+      RETURN_IF_CUDNN_FRONTEND_ERROR(graph_.build_plan_at_index(*plan_id));
+    } else {
+      RETURN_IF_CUDNN_FRONTEND_ERROR(graph_.build_plans());
     }
-    RETURN_CUDNN_FRONTEND_STATUS(graph_.build_plans());
   }
+
+  ABSL_ASSIGN_OR_RETURN(std::optional<int64_t> workspace_limit_bytes,
+                        GetCudnnWorkspaceLimitBytes());
+  if (workspace_limit_bytes.has_value()) {
+    const int64_t workspace_size = graph_.get_workspace_size();
+    if (workspace_size > *workspace_limit_bytes) {
+      return absl::ResourceExhaustedError(absl::StrFormat(
+          "cuDNN graph execution plan requires %d bytes of workspace, which "
+          "exceeds TF_CUDNN_WORKSPACE_LIMIT_IN_MB=%d (%d bytes).",
+          workspace_size, *workspace_limit_bytes >> 20,
+          *workspace_limit_bytes));
+    }
+  }
+  return absl::OkStatus();
 }
 
 CudnnGraph::VariantPack CudnnGraph::PackOperands(

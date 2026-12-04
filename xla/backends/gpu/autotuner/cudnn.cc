@@ -21,10 +21,12 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/autotuner/codegen_backend.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -340,19 +342,16 @@ GetConvolutionCustomCallConfigs(const HloCustomCallInstruction* instr,
       /*require_command_buffer=*/false};
 
   // Try to get algorithms without fallback first, as fallback algorithms can be
-  // very slow.
-  std::vector<CudnnBackendConfig> algorithm_configs;
+  // very slow. If primary algorithms are empty or all rejected by the workspace
+  // limit, retry with fallback algorithms.
   ABSL_ASSIGN_OR_RETURN(
-      algorithm_configs,
-      GetAlgorithms(dnn, conv_kind, input_type, output_type, stream,
-                    gpu_conv_config, engine_options, /*use_fallback=*/false));
-
-  if (algorithm_configs.empty()) {
-    ABSL_ASSIGN_OR_RETURN(
-        algorithm_configs,
-        GetAlgorithms(dnn, conv_kind, input_type, output_type, stream,
-                      gpu_conv_config, engine_options, /*use_fallback=*/true));
-  }
+      std::vector<CudnnBackendConfig> algorithm_configs,
+      GetConvolutionAlgorithmsWithFallback(
+          [&](bool use_fallback) -> absl::StatusOr<std::vector<CudnnBackendConfig>> {
+            return GetAlgorithms(dnn, conv_kind, input_type, output_type,
+                                 stream, gpu_conv_config, engine_options,
+                                 use_fallback);
+          }));
 
   std::vector<std::unique_ptr<BackendConfig>> configs;
   configs.reserve(algorithm_configs.size());
@@ -478,6 +477,46 @@ absl::Status CudnnBackend::ApplyConfig(HloInstruction& instr,
 
   return absl::UnimplementedError(
       "Cudnn backend doesn't support this instruction.");
+}
+
+absl::StatusOr<std::vector<CudnnBackendConfig>>
+GetConvolutionAlgorithmsWithFallback(
+    absl::FunctionRef<
+        absl::StatusOr<std::vector<CudnnBackendConfig>>(bool use_fallback)>
+        get_algorithms) {
+  std::vector<CudnnBackendConfig> algorithm_configs;
+  absl::Status primary_exhausted_status = absl::OkStatus();
+  absl::StatusOr<std::vector<CudnnBackendConfig>> primary_configs =
+      get_algorithms(/*use_fallback=*/false);
+  if (primary_configs.ok()) {
+    algorithm_configs = std::move(*primary_configs);
+  } else if (absl::IsResourceExhausted(primary_configs.status())) {
+    primary_exhausted_status = primary_configs.status();
+  } else {
+    return primary_configs.status();
+  }
+
+  if (algorithm_configs.empty()) {
+    absl::StatusOr<std::vector<CudnnBackendConfig>> fallback_configs =
+        get_algorithms(/*use_fallback=*/true);
+    if (fallback_configs.ok()) {
+      algorithm_configs = std::move(*fallback_configs);
+      if (algorithm_configs.empty() && !primary_exhausted_status.ok()) {
+        return primary_exhausted_status;
+      }
+    } else if (absl::IsResourceExhausted(fallback_configs.status())) {
+      if (!primary_exhausted_status.ok()) {
+        return absl::ResourceExhaustedError(
+            absl::StrCat(primary_exhausted_status.message(),
+                         " Fallback plans: ", fallback_configs.status().message()));
+      }
+      return fallback_configs.status();
+    } else {
+      return fallback_configs.status();
+    }
+  }
+
+  return algorithm_configs;
 }
 
 }  // namespace gpu

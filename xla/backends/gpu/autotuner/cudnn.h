@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "xla/backends/autotuner/backends.pb.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/compiler.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -82,6 +84,16 @@ class CudnnBackend : public GpuCodegenBackend {
 
   bool IsSupported(const HloInstruction& instr) override;
 };
+
+// Queries primary cuDNN convolution algorithms first, falling back to fallback
+// algorithms if primary returns an empty list or ResourceExhaustedError (for
+// example when every primary plan exceeds TF_CUDNN_WORKSPACE_LIMIT_IN_MB).
+absl::StatusOr<std::vector<stream_executor::dnn::AlgorithmProto>>
+GetConvolutionAlgorithmsWithFallback(
+    absl::FunctionRef<
+        absl::StatusOr<std::vector<stream_executor::dnn::AlgorithmProto>>(
+            bool use_fallback)>
+        get_algorithms);
 
 }  // namespace gpu
 }  // namespace xla

@@ -92,7 +92,7 @@ std::vector<ExecutionInput> CreateExecutionInputsFromBuffers(
   return inputs;
 }
 
-int GetScratchBytes(const GpuExecutable& executable) {
+int64_t GetScratchBytes(const GpuExecutable& executable) {
   // Group scratch slices by allocation.
   absl::flat_hash_map<const BufferAllocation*,
                       std::vector<BufferAllocation::Slice>>
@@ -122,7 +122,7 @@ int GetScratchBytes(const GpuExecutable& executable) {
     }
   }
 
-  return static_cast<int>(scratch_bytes);
+  return scratch_bytes;
 }
 
 // Initialize a specific input buffer with custom values.
